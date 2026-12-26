@@ -1376,7 +1376,8 @@ func (r *KubescapeRuntime) evaluateDirectEscalation(args map[string]any) FactRes
 	primitive := rbacgraph.EscalationPrimitive(primitiveValue)
 	switch primitive {
 	case rbacgraph.PrimitiveImpersonate, rbacgraph.PrimitiveEscalateVerb, rbacgraph.PrimitiveBindVerb,
-		rbacgraph.PrimitiveAssignServiceAccount, rbacgraph.PrimitiveMintServiceAccountToken:
+		rbacgraph.PrimitiveCreateClusterRole, rbacgraph.PrimitiveAssignServiceAccount,
+		rbacgraph.PrimitiveMintServiceAccountToken:
 	default:
 		return invalidFact("invalid_escalation_primitive")
 	}

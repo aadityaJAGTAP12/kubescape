@@ -32,6 +32,11 @@
 //     escape hatch from its RBAC self-escalation prevention -- a subject
 //     with both can rewrite the target role; acquiring its rules also
 //     requires an existing or authorized new/edited binding.
+//   - create-clusterrole: create and escalate on clusterroles lets a
+//     subject author arbitrary rules on a new ClusterRole. With bind on
+//     clusterroles and create on clusterrolebindings, it can bind that role
+//     to itself. Collection creates have an empty request name, while bind
+//     may be restricted to a valid, unused ClusterRole name.
 //   - bind-verb: the "bind" verb on roles/clusterroles, combined with
 //     create on rolebindings/clusterrolebindings or update/patch on an
 //     existing binding of that role, lets a subject attach any
@@ -53,7 +58,7 @@
 //     subresource (the TokenRequest API) mints a live token for the named
 //     ServiceAccount directly, no pod required.
 //
-// Two further things are modeled outside the five primitives above, both
+// Two further things are modeled outside the six primitives above, both
 // because a security-facing tool erring toward under-reporting reachable
 // power is the more dangerous failure mode:
 //
@@ -162,6 +167,7 @@ const (
 	PrimitiveImpersonate             EscalationPrimitive = "impersonate"
 	PrimitiveEscalateVerb            EscalationPrimitive = "escalate-verb"
 	PrimitiveBindVerb                EscalationPrimitive = "bind-verb"
+	PrimitiveCreateClusterRole       EscalationPrimitive = "create-clusterrole"
 	PrimitiveAssignServiceAccount    EscalationPrimitive = "assign-serviceaccount"
 	PrimitiveMintServiceAccountToken EscalationPrimitive = "mint-serviceaccount-token"
 )
@@ -171,8 +177,8 @@ const (
 // (GrantedRules / Unbounded) is meaningful for a given edge: impersonate,
 // assign-serviceaccount, and mint-serviceaccount-token lead to assuming a
 // concrete other identity (ToSubject set); escalate-verb and bind-verb
-// grant additional rules directly, with no distinct identity to name
-// (GrantedRules and/or Unbounded set instead).
+// grant additional rules directly, while create-clusterrole grants arbitrary
+// newly authored permissions (GrantedRules and/or Unbounded set instead).
 type EscalationEdge struct {
 	Primitive EscalationPrimitive
 	// Detail is a human-readable explanation naming the object(s) involved
@@ -186,7 +192,7 @@ type EscalationEdge struct {
 	// Unbounded marks either an unrestricted permission grant or an identity
 	// set that cannot be fully enumerated. ImpersonatedKind distinguishes the
 	// latter: choosing any User/ServiceAccount does not create new permissions.
-	// A role rewrite can grant arbitrary rules through a usable binding.
+	// A role rewrite or newly created ClusterRole can grant arbitrary rules.
 	// Unconfirmed rewrite capabilities remain warnings rather than grants
 	// (see PermissionsUnconfirmed). This field also records
 	// conservative missing-target warnings; ScopeUnknown distinguishes an
@@ -218,7 +224,8 @@ type EscalationEdge struct {
 
 	// Target is the Role or ClusterRole an escalate-verb edge rewrites or a
 	// bind-verb edge binds, so a caller can tell which object an edge is
-	// about without parsing Detail. Nil on every other primitive.
+	// about without parsing Detail. A create-clusterrole edge has no target
+	// name because it represents creating a new object.
 	Target *RoleTarget
 }
 

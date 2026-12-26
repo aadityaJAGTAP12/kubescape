@@ -89,6 +89,8 @@ func (idx *Index) directEscalationEdgesForPrimitiveInScope(subject Subject, rule
 		candidates = idx.rewriteEdgesInScope(subject, rules, rewrites, additionalNamespaces, scope, nil)
 	case PrimitiveBindVerb:
 		appendEdges(idx.bindVerbEdgesInScope(subject, rules, additionalNamespaces, scope))
+	case PrimitiveCreateClusterRole:
+		appendEdges(idx.createClusterRoleEdges(rules))
 	case PrimitiveAssignServiceAccount:
 		appendEdges(idx.assignServiceAccountEdges(rules))
 	case PrimitiveMintServiceAccountToken:
@@ -582,6 +584,15 @@ func (idx *Index) primitiveExpansionWithinBudget(subject Subject, rules []Scoped
 			}
 		}
 		return true
+	case PrimitiveCreateClusterRole:
+		// createClusterRoleEdges checks each rule's grants and names several
+		// times, then walks the collected names, so charge several rule scans.
+		// bindingCreation is charged separately.
+		if !consumeProduct(8, ruleScanCost) ||
+			!consume(clusterBindingScans.in("")) ||
+			!consume(1) {
+			return false
+		}
 	default:
 		return false
 	}
@@ -613,6 +624,7 @@ func (idx *Index) directEscalationCandidatesAcquired(subject Subject, rules []Sc
 	appendEdges(idx.impersonateEdges(rules))
 	candidates = append(candidates, idx.rewriteEdges(subject, rules, rewrites, additionalNamespaces, acquired)...)
 	appendEdges(idx.bindVerbEdges(subject, rules, additionalNamespaces))
+	appendEdges(idx.createClusterRoleEdges(rules))
 	appendEdges(idx.assignServiceAccountEdges(rules))
 	appendEdges(idx.mintServiceAccountTokenEdges(rules))
 
@@ -809,6 +821,113 @@ func (c *roleCoverage) add(rule rbacv1.PolicyRule) {
 		}
 		c.names[n] = true
 	}
+}
+
+// createClusterRoleEdges models creating a ClusterRole with rules of the
+// subject's choosing and binding it with a new ClusterRoleBinding, either by an
+// ordinary create or by server-side apply. An ordinary create and its escalate
+// check use the empty request name. Apply creates through patch, so create,
+// patch and escalate must all cover the object's real name. bind must cover it
+// too.
+//
+// idx.clusterRoles can show a name is taken but never that it is free, since it
+// may be partial. An edge that needs a particular name is therefore reported as
+// PermissionsUnconfirmed. Rewriting an existing ClusterRole is
+// escalateVerbEdges's job.
+func (idx *Index) createClusterRoleEdges(rules []ScopedRule) []EscalationEdge {
+	canCreateBinding, bindingNames := idx.bindingCreation(rules, "clusterrolebindings", "")
+	if !canCreateBinding {
+		return nil
+	}
+
+	canCreatePlain, canEscalatePlain, bindUnrestricted := false, false, false
+	createCoverage := &roleCoverage{names: map[string]bool{}}
+	patchCoverage := &roleCoverage{names: map[string]bool{}}
+	escalateCoverage := &roleCoverage{names: map[string]bool{}}
+	bindSet := map[string]bool{}
+
+	for _, scoped := range rules {
+		if scoped.Namespace != "" {
+			continue
+		}
+		rule := scoped.Rule
+		if ruleGrantsUnnamedCreate(rule, rbacv1.GroupName, "clusterroles") {
+			canCreatePlain = true
+		}
+		if ruleGrants(rule, rbacv1.GroupName, "clusterroles", "create") {
+			createCoverage.add(rule)
+		}
+		if ruleGrants(rule, rbacv1.GroupName, "clusterroles", "patch") {
+			patchCoverage.add(rule)
+		}
+		if ruleGrants(rule, rbacv1.GroupName, "clusterroles", "escalate") {
+			if len(rule.ResourceNames) == 0 || resourceNameMatches(rule.ResourceNames, "") {
+				canEscalatePlain = true
+			}
+			escalateCoverage.add(rule)
+		}
+		if ruleGrants(rule, rbacv1.GroupName, "clusterroles", "bind") {
+			names, restricted := namedResources(rule)
+			if !restricted {
+				bindUnrestricted = true
+			}
+			for _, name := range names {
+				bindSet[name] = true
+			}
+		}
+	}
+
+	const detail = "can create a ClusterRole with arbitrary rules and bind it with a ClusterRoleBinding"
+	newEdge := func(detail string, unconfirmed bool) []EscalationEdge {
+		edge := EscalationEdge{
+			Primitive:              PrimitiveCreateClusterRole,
+			Detail:                 detail,
+			Unbounded:              true,
+			PermissionsUnconfirmed: unconfirmed,
+		}
+		// Only certain binding names work, so one must be reserved.
+		if bindingNames != nil {
+			edge.claim = &bindingClaim{resource: "clusterrolebindings", names: bindingNames}
+		}
+		return []EscalationEdge{edge}
+	}
+	usable := func(name string) bool {
+		if name == "" || len(content.IsPathSegmentName(name)) != 0 {
+			return false
+		}
+		_, exists := idx.clusterRoles[name]
+		return !exists
+	}
+
+	plain := canCreatePlain && canEscalatePlain
+	if plain && bindUnrestricted {
+		return newEdge(detail, false)
+	}
+
+	candidates := map[string]bool{}
+	for _, names := range []map[string]bool{createCoverage.names, patchCoverage.names, escalateCoverage.names, bindSet} {
+		for name := range names {
+			candidates[name] = true
+		}
+	}
+	covers := func(c *roleCoverage, name string) bool {
+		return c.unrestricted || c.names[name]
+	}
+
+	for _, name := range slices.Sorted(maps.Keys(candidates)) {
+		if !usable(name) || (!bindUnrestricted && !bindSet[name]) {
+			continue
+		}
+		if plain {
+			return newEdge(detail+` via an ordinary create as "`+name+
+				`"; an incomplete collection can't confirm that name is free`, true)
+		}
+		if covers(createCoverage, name) && covers(patchCoverage, name) && covers(escalateCoverage, name) {
+			return newEdge(detail+` via server-side apply as "`+name+
+				`"; an incomplete collection can't confirm that name is free`, true)
+		}
+	}
+	return nil
 }
 
 // mergeCoverage returns the union of two coverages, either of which may be
